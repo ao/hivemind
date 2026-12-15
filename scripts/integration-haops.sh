@@ -9,9 +9,10 @@
 # and a curl client, as in scripts/integration-ha.sh: servers s0, s1 and
 # s2 at fixed addresses, workers w1 and w2 with routers. The old binary,
 # OLD_TAG (v2.3.1, the published 2.3, unless HIVEMIND_OLD_TAG says
-# otherwise), is built from the tag's source with golang:1.27, as this build is: from
-# HIVEMIND_OLD_SRC, or .scratch/hivemind-$OLD_TAG-src, or the tag in this
-# repository, or the tag's archive on GitHub. Both are built with -tags
+# otherwise), is built from the tag's source as this build is (cl_go_build
+# in scripts/lib/cluster.sh): from HIVEMIND_OLD_SRC, or
+# .scratch/hivemind-$OLD_TAG-src, or the tag in this repository, or the
+# tag's archive on GitHub. Both are built with -tags
 # hivemind_testknobs, and the servers run with HIVEMIND_TEST_LOCAL_READS=1,
 # so that each server's own store can be read.
 #
@@ -133,11 +134,8 @@ build_old() {
 	local src
 	src=$(old_src)
 	mkdir -p "$CL_WORK"
-	cl_note "building $OLD_TAG from $src"
-	docker run --rm -v "$src:/src" -v "$CL_WORK:/out" -v "$CACHE_VOLUME:/cache" -w /src \
-		-e GOMODCACHE=/cache/mod -e GOCACHE=/cache/build -e GOFLAGS=-buildvcs=false \
-		-e GOPROXY=direct -e GOSUMDB=off -e GOTOOLCHAIN=local -e CGO_ENABLED=0 \
-		"$GO_IMAGE" go build -trimpath -tags hivemind_testknobs -ldflags "-X main.version=$OLD_TAG" -o /out/hivemind-old ./cmd/hivemind
+	cl_note "building $OLD_TAG from $src ($(cl_go_where))"
+	cl_go_build "$src" "$CL_WORK/hivemind-old" -tags hivemind_testknobs -ldflags "-X main.version=$OLD_TAG" ./cmd/hivemind
 }
 
 cl_build

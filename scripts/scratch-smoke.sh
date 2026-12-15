@@ -1,7 +1,7 @@
 #!/bin/sh
-# Builds a static linux/amd64 hivemind in a golang container and copies it into
-# an empty image (FROM scratch: no libc, no shell, no CA bundle). The image runs
-# with its working directory at /, and the script checks that:
+# Builds a static linux hivemind for the Docker daemon's architecture and copies
+# it into an empty image (FROM scratch: no libc, no shell, no CA bundle). The
+# image runs with its working directory at /, and the script checks that:
 #
 #   - version and --help run;
 #   - init creates a cluster in a data volume;
@@ -51,11 +51,34 @@ fail() {
 	exit 1
 }
 
-docker run --rm -v "$repo":/src -v "$out":/out -w /src \
-	-e GOTOOLCHAIN=local -e GOFLAGS=-buildvcs=false \
-	-e CGO_ENABLED=0 -e GOOS=linux -e GOARCH=amd64 \
-	-e GOPROXY="$GOPROXY_VALUE" \
-	"$GO_IMAGE" go build -trimpath -ldflags "-s -w" -o /out/hivemind ./cmd/hivemind
+# The binary is for the Docker daemon's machine, so the image runs natively:
+# linux/amd64 on the CI runner, linux/arm64 on an Apple silicon Mac. It is
+# built with the go command on this machine when there is one, or in
+# $GO_IMAGE; HIVEMIND_GO_BUILD=host or docker says which.
+arch=$(docker version -f '{{.Server.Arch}}' 2>/dev/null || echo amd64)
+case "$arch" in
+x86_64) arch=amd64 ;;
+aarch64) arch=arm64 ;;
+esac
+where=${HIVEMIND_GO_BUILD:-}
+if [ -z "$where" ]; then
+	if command -v go >/dev/null 2>&1; then where=host; else where=docker; fi
+fi
+echo "scratch smoke: building linux/$arch ($where)"
+case "$where" in
+host)
+	(cd "$repo" && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" GOFLAGS=-buildvcs=false \
+		go build -trimpath -ldflags "-s -w" -o "$out/hivemind" ./cmd/hivemind)
+	;;
+docker)
+	docker run --rm -v "$repo":/src -v "$out":/out -w /src \
+		-e GOTOOLCHAIN=local -e GOFLAGS=-buildvcs=false \
+		-e CGO_ENABLED=0 -e GOOS=linux -e GOARCH="$arch" \
+		-e GOPROXY="$GOPROXY_VALUE" \
+		"$GO_IMAGE" go build -trimpath -ldflags "-s -w" -o /out/hivemind ./cmd/hivemind
+	;;
+*) fail "HIVEMIND_GO_BUILD must be host or docker, got '$where'" ;;
+esac
 cp "$repo/test/scratch/Dockerfile" "$out/Dockerfile"
 docker build -q -t "$tag" "$out" >/dev/null
 

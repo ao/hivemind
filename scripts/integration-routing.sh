@@ -334,8 +334,9 @@ cl_note "http redirects to https with 308; an unknown host gets a plain 404"
 # are the router's, none of the client's, and Host is the table's host
 # whatever the client wrote.
 CLIENT_IP=$(cl_ip_of "$CLIENT")
+UPPER_HOST=$(tr '[:lower:]' '[:upper:]' <<<"$HOST") # not ${HOST^^}: bash 3.2 has no case conversion
 seen=$(docker exec "$CLIENT" curl -s --max-time 10 --http1.1 --cacert /tmp/root.pem --resolve "$HOST:$HTTPS_PORT:$W1_IP" \
-	-H "Host: ${HOST^^}.:1234" -H "X-Forwarded-For: 6.6.6.6" -H "X-Forwarded-Port: 80" -H "X-Forwarded-Prefix: /admin" \
+	-H "Host: $UPPER_HOST.:1234" -H "X-Forwarded-For: 6.6.6.6" -H "X-Forwarded-Port: 80" -H "X-Forwarded-Prefix: /admin" \
 	-H "True-Client-IP: 6.6.6.6" -H "X-Real-IP: 6.6.6.6" -H "Forwarded: for=6.6.6.6" "https://$HOST:$HTTPS_PORT/" | tr -d '\r')
 want_lines=("Host: $HOST:$HTTPS_PORT" "X-Forwarded-For: $CLIENT_IP" "X-Forwarded-Host: $HOST:$HTTPS_PORT"
 	"X-Forwarded-Port: $HTTPS_PORT" "X-Forwarded-Proto: https")
@@ -542,10 +543,7 @@ cl_note "rolling updates of api, then who: $total requests for / and /v1/x throu
 # trailers are what it has to carry. Its health check is TCP: the agent's
 # HTTP check speaks HTTP/1.1, which an h2c-only server refuses.
 mkdir -p "$CL_WORK/h2c"
-docker run --rm -v "$REPO:/src" -v "$CACHE_VOLUME:/cache" -w /src \
-	-e GOMODCACHE=/cache/mod -e GOCACHE=/cache/build -e GOFLAGS=-buildvcs=false \
-	-e GOPROXY=direct -e GOSUMDB=off -e GOTOOLCHAIN=local -e CGO_ENABLED=0 \
-	"$GO_IMAGE" go build -trimpath -o "/src/${CL_WORK#"$REPO"/}/h2c/h2ctest" ./test/h2ctest || cl_fail "could not build test/h2ctest"
+cl_go_build "$REPO" "$CL_WORK/h2c/h2ctest" ./test/h2ctest || cl_fail "could not build test/h2ctest"
 for c in "${CL_NAMES[@]}"; do
 	tar -C "$CL_WORK/h2c" -cf - h2ctest | docker exec -i "$c" docker import --change 'ENTRYPOINT ["/h2ctest"]' - "$H2C_IMAGE" >/dev/null ||
 		cl_fail "could not import $H2C_IMAGE into $c"

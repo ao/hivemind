@@ -893,10 +893,7 @@ scenario_server_down() {
 
 note "building hivemind and edgetool"
 cl_build
-docker run --rm -v "$REPO:/src" -v "$CACHE_VOLUME:/cache" -w /src \
-	-e GOMODCACHE=/cache/mod -e GOCACHE=/cache/build -e GOFLAGS=-buildvcs=false \
-	-e GOPROXY=direct -e GOSUMDB=off -e GOTOOLCHAIN=local -e CGO_ENABLED=0 \
-	"$GO_IMAGE" go build -trimpath -o "/src/${CL_WORK#"$REPO"/}/edgetool" ./test/edgetool
+cl_go_build "$REPO" "$CL_WORK/edgetool" ./test/edgetool || cl_fail "could not build test/edgetool"
 cl_create_network
 
 for CUR in "${SCENARIOS[@]}"; do

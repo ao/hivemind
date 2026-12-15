@@ -6,6 +6,10 @@
 # sourcing, and calls cl_init, then cl_start_nodes, and cl_trap_cleanup.
 # Written for bash 3.2 (macOS) as well as bash 5.
 #
+# The binaries are built with the go command on this machine when there is
+# one, or in $GO_IMAGE: HIVEMIND_GO_BUILD=host or docker says which (see
+# cl_go_build).
+#
 # Node names: index 0 is the server, 1.. are workers. CL_NAMES and CL_IDS are
 # parallel arrays; CL_IDS is filled by cl_join.
 
@@ -132,15 +136,66 @@ cl_create_network() {
 	cl_fail "could not create $CL_NET on a free subnet"
 }
 
-# cl_build builds the hivemind binary into $CL_WORK/hivemind, with the build
-# tags in CL_GO_TAGS and the linker flags in CL_GO_LDFLAGS (none by default).
-cl_build() {
-	mkdir -p "$CL_WORK"
-	cl_note "building the hivemind binary for linux in $GO_IMAGE${CL_GO_TAGS:+ with tags $CL_GO_TAGS}"
-	docker run --rm -v "$REPO:/src" -v "$CACHE_VOLUME:/cache" -w /src \
+# cl_go_where prints where cl_go_build builds: "host", with the go command on
+# this machine, or "docker", in $GO_IMAGE with the cache volume. It follows
+# HIVEMIND_GO_BUILD, host or docker; unset, it is host when go is on PATH.
+cl_go_where() {
+	case "${HIVEMIND_GO_BUILD:-}" in
+	host | docker) echo "$HIVEMIND_GO_BUILD" ;;
+	"") if command -v go >/dev/null 2>&1; then echo host; else echo docker; fi ;;
+	*)
+		echo "cluster: HIVEMIND_GO_BUILD must be host or docker, got '$HIVEMIND_GO_BUILD'" >&2
+		return 1
+		;;
+	esac
+}
+
+# cl_docker_arch prints the GOARCH of the Docker daemon's machine, which the
+# nodes run on: amd64 on most CI runners, arm64 on an Apple silicon Mac.
+cl_docker_arch() {
+	local a
+	a=$(docker version -f '{{.Server.Arch}}' 2>/dev/null) || a=amd64
+	case "$a" in
+	x86_64) echo amd64 ;;
+	aarch64) echo arm64 ;;
+	*) echo "$a" ;;
+	esac
+}
+
+# cl_go_build SRC OUT [GO-BUILD-ARGS...]: a static linux binary for the
+# nodes' architecture, from the module in SRC, at the absolute path OUT. On
+# the host it uses this machine's go command, build cache and GOPROXY; in
+# Docker, $GO_IMAGE with the cache volume and GOPROXY=direct. Either way
+# with -trimpath and CGO off.
+cl_go_build() {
+	local src=$1 out=$2 where
+	shift 2
+	where=$(cl_go_where) || return 1
+	mkdir -p "$(dirname "$out")"
+	if [ "$where" = host ]; then
+		(cd "$src" && CGO_ENABLED=0 GOOS=linux GOARCH=$(cl_docker_arch) GOFLAGS=-buildvcs=false \
+			go build -trimpath -o "$out" "$@")
+		return
+	fi
+	docker run --rm -v "$src:/src" -v "$(dirname "$out"):/out" -v "$CACHE_VOLUME:/cache" -w /src \
 		-e GOMODCACHE=/cache/mod -e GOCACHE=/cache/build -e GOFLAGS=-buildvcs=false \
 		-e GOPROXY=direct -e GOSUMDB=off -e GOTOOLCHAIN=local -e CGO_ENABLED=0 \
-		"$GO_IMAGE" go build -trimpath -tags "${CL_GO_TAGS:-}" -ldflags "${CL_GO_LDFLAGS:-}" -o "/src/${CL_WORK#"$REPO"/}/hivemind" ./cmd/hivemind
+		"$GO_IMAGE" go build -trimpath -o "/out/$(basename "$out")" "$@"
+}
+
+# cl_build builds the hivemind binary into $CL_WORK/hivemind, with the build
+# tags in CL_GO_TAGS and the linker flags in CL_GO_LDFLAGS (none by default).
+# See cl_go_build for where.
+cl_build() {
+	local where
+	mkdir -p "$CL_WORK"
+	where=$(cl_go_where) || cl_fail "cannot build"
+	if [ "$where" = host ]; then
+		cl_note "building the hivemind binary for linux/$(cl_docker_arch) with $(go env GOVERSION) on this machine${CL_GO_TAGS:+, with tags $CL_GO_TAGS}"
+	else
+		cl_note "building the hivemind binary for linux in $GO_IMAGE${CL_GO_TAGS:+ with tags $CL_GO_TAGS}"
+	fi
+	cl_go_build "$REPO" "$CL_WORK/hivemind" -tags "${CL_GO_TAGS:-}" -ldflags "${CL_GO_LDFLAGS:-}" ./cmd/hivemind
 }
 
 # cl_run_node NAME [DOCKER-RUN-OPTIONS...]: start one node as dind on the
