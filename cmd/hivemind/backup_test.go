@@ -73,7 +73,7 @@ func TestBackupAndRestoreCommands(t *testing.T) {
 		t.Fatalf("restored CA: %v", err)
 	}
 	// The restored client config finds the restored token.
-	cc, err := readClientConfig(filepath.Join(home2, ".config", "hivemind", "config.yaml"), true)
+	cc, err := readClientConfig(defaultClientConfig(t), true)
 	if err != nil || cc.TokenFile != filepath.Join(target, auth.TokenFileName) {
 		t.Fatalf("client config %+v, %v", cc, err)
 	}
