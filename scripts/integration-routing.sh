@@ -390,17 +390,32 @@ done
 cl_note "the server's /metrics has every router's requests and certificate, by node"
 
 # count_loop starts requests through the given routers in the client, one
-# after another, each code on a line of FILE, until FILE.stop exists.
+# after another, each code on a line of FILE, until FILE.stop exists. It
+# creates FILE.done when it has stopped, as paths.sh and h2ctest loop do.
 count_loop() { # count_loop FILE IP...
 	local f=$1
 	shift
 	docker exec -d "$CLIENT" sh -c "while [ ! -e $f.stop ]; do for ip in $*; do curl -s -o /dev/null -w '%{http_code}\n' \
-		--max-time 15 --cacert /tmp/root.pem --resolve $HOST:$HTTPS_PORT:\$ip https://$HOST:$HTTPS_PORT/ >>$f; done; done"
+		--max-time 15 --cacert /tmp/root.pem --resolve $HOST:$HTTPS_PORT:\$ip https://$HOST:$HTTPS_PORT/ >>$f; done; done; touch $f.done"
+}
+# loops_stopped FILE...: wait until each loop writing to FILE has seen
+# FILE.stop and ended, its last requests too: up to four of 15 s each.
+loops_stopped() {
+	docker exec "$CLIENT" sh -c 'for f; do touch "$f.stop"; done' sh "$@"
+	wait_for 120 docker exec "$CLIENT" sh -c 'for f; do [ -e "$f.done" ] || exit 1; done' sh "$@" ||
+		cl_fail "the request loops $* did not stop within 120 s"
 }
 stop_loop() { # stop_loop FILE: stops the loop and prints "total failed"
-	docker exec "$CLIENT" touch "$1.stop"
-	sleep 16
+	loops_stopped "$1" >&2
 	docker exec "$CLIENT" sh -c "awk '{ n++ } \$1 != \"200\" { bad++ } END { print n+0, bad+0 }' $1"
+}
+# gen_gone APP GEN: no node has a container of APP's generation GEN left,
+# so its old copies have drained and stopped.
+gen_gone() {
+	local c
+	for c in "${CL_NAMES[@]}"; do
+		[ -z "$(docker exec "$c" docker ps -aq --filter "label=hivemind.app=$1" --filter "label=hivemind.generation=$2")" ] || return 1
+	done
 }
 
 # A rolling update, with requests through all three routers the whole time.
@@ -410,7 +425,8 @@ deploy 2 || cl_fail "deploy who version 2"
 ROLL_AT=$(date +%s)
 wait_for 180 on_two_nodes 2 || cl_fail "the rollout did not finish: $(who_rows | tr '\n' ';')"
 cl_note "rollout to generation 2 finished in $(($(date +%s) - ROLL_AT)) s"
-sleep 10 # the old copies' drain delay, and their stop
+# The old copies' drain delay, and their stop, under the requests.
+wait_for 30 gen_gone who 1 || cl_fail "generation 1 containers of who are left 30 s after the rollout"
 read -r total bad <<<"$(stop_loop /tmp/rollout)"
 [ "$total" -ge 30 ] || cl_fail "only $total requests during the rollout"
 [ "$bad" -eq 0 ] || cl_fail "$bad of $total requests failed during the rollout: $(docker exec "$CLIENT" sort /tmp/rollout | uniq -c)"
@@ -515,6 +531,7 @@ while [ ! -e "$f.stop" ]; do
 		done
 	done
 done
+touch "$f.done"
 EOF
 docker exec -d "$CLIENT" sh /tmp/paths.sh /tmp/paths "$HOST" "$HTTPS_PORT" "${IPS[@]}"
 sleep 3
@@ -522,14 +539,13 @@ deploy_api 2 || cl_fail "deploy api version 2"
 ROLL_AT=$(date +%s)
 wait_for 180 rolled api 2 || cl_fail "the rollout of api did not finish: $(app_rows api | tr '\n' ';')"
 cl_note "rollout of api to generation 2 finished in $(($(date +%s) - ROLL_AT)) s"
-sleep 10
+wait_for 30 gen_gone api 1 || cl_fail "generation 1 containers of api are left 30 s after its rollout"
 deploy 3 || cl_fail "deploy who version 3"
 ROLL_AT=$(date +%s)
 wait_for 180 on_two_nodes 3 || cl_fail "the rollout of who did not finish: $(who_rows | tr '\n' ';')"
 cl_note "rollout of who to generation 3 finished in $(($(date +%s) - ROLL_AT)) s"
-sleep 10
-docker exec "$CLIENT" touch /tmp/paths.stop
-sleep 16
+wait_for 30 gen_gone who 2 || cl_fail "generation 2 containers of who are left 30 s after its rollout"
+loops_stopped /tmp/paths
 read -r total bad <<<"$(docker exec "$CLIENT" awk '{ n++ } !(($1 == "/" && $2 == "200" && $3 == "who") || ($1 == "/v1/x" && $2 == "200" && $3 == "api")) { bad++ } END { print n+0, bad+0 }' /tmp/paths)"
 [ "$total" -ge 60 ] || cl_fail "only $total requests during the two rollouts"
 [ "$bad" -eq 0 ] || cl_fail "$bad of $total requests failed or reached the wrong app during the rollouts: $(docker exec "$CLIENT" sort /tmp/paths | uniq -c | tr '\n' ';')"
@@ -607,9 +623,9 @@ deploy_grpc 2 || cl_fail "deploy grpc version 2"
 ROLL_AT=$(date +%s)
 wait_for 180 rolled grpc 2 || cl_fail "the rollout of grpc did not finish: $(app_rows grpc | tr '\n' ';')"
 cl_note "rollout of grpc to generation 2 finished in $(($(date +%s) - ROLL_AT)) s"
-sleep 10 # the old copies' drain delay, and their stop
-docker exec "$CLIENT" touch /tmp/grpc.stop
-sleep 16
+# The old copies' drain delay, and their stop, under the calls.
+wait_for 30 gen_gone grpc 1 || cl_fail "generation 1 containers of grpc are left 30 s after its rollout"
+loops_stopped /tmp/grpc
 read -r total bad gens <<<"$(docker exec "$CLIENT" awk '{ n++ } $2 != "ok" { bad++ }
 	$2 == "ok" { split($3, a, "@"); g[a[1]] = 1 } END { s = ""; for (k in g) s = s k ","; print n+0, bad+0, s }' /tmp/grpc)"
 [ "$total" -ge 30 ] || cl_fail "only $total calls during the rollout of grpc"
@@ -708,8 +724,7 @@ docker exec -d "$CLIENT" sh /tmp/paths.sh /tmp/rs2 "$HOST" "$HTTPS_PORT" "$W1_IP
 docker exec -d "$CLIENT" /tmp/h2ctest loop -url "https://$HOST:$HTTPS_PORT" -ca /tmp/root.pem -out /tmp/rs2grpc \
 	"$W1_IP:$HTTPS_PORT" "$W2_IP:$HTTPS_PORT"
 sleep 45
-docker exec "$CLIENT" touch /tmp/rs2.stop /tmp/rs2grpc.stop
-sleep 16
+loops_stopped /tmp/rs1 /tmp/rs1grpc /tmp/rs2 /tmp/rs2grpc
 for i in 1 2; do
 	[ "$(log_count "${CL_NAMES[$i]}" 'reading the routing table again')" = "${AGAIN[$i]}" ] ||
 		cl_fail "${CL_NAMES[$i]}'s router read the table while it was cut off, so this did not test its last table"
@@ -756,8 +771,7 @@ docker exec -d -e SSL_CERT_FILE=/etc/pebble-minica.pem "$S" sh -c \
 	"exec hivemind serve --advertise $S_IP --min-ready 0s --start-grace 5m $(route_flags 0.0.0.0) >>/var/log/hivemind.log 2>&1"
 wait_for 30 docker exec "$S" hivemind status || cl_fail "the API did not answer after hivemind started again"
 sleep 5
-docker exec "$CLIENT" touch /tmp/rs3.stop
-sleep 16
+loops_stopped /tmp/rs3
 read -r total bad down after <<<"$(docker exec "$CLIENT" awk '{ n++ }
 	$2 == "000" { d++; a = 0; next }
 	($1 == "/" && $2 == "200" && $3 == "who") || ($1 == "/v1/x" && $2 == "200" && $3 == "api") { a++; next }

@@ -27,7 +27,8 @@
 //
 // loop makes a unary call, a server stream and a bidirectional stream
 // through each IP:PORT in turn until the file -out.stop exists, and appends
-// a line for each to -out: "KIND ok NAME" or "KIND fail ERROR".
+// a line for each to -out: "KIND ok NAME" or "KIND fail ERROR". When it has
+// stopped, it creates -out.done.
 package main
 
 import (
@@ -359,7 +360,10 @@ func loop(args []string) error {
 	for {
 		for _, c := range clients {
 			if _, err := os.Stat(*out + ".stop"); err == nil {
-				return nil
+				if err := f.Close(); err != nil {
+					return err
+				}
+				return os.WriteFile(*out+".done", nil, 0o644)
 			}
 			for _, kind := range []string{"unary", "server", "bidi"} {
 				name, err := call(context.Background(), c, *url, kind, false)

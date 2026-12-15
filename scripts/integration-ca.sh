@@ -177,16 +177,16 @@ for ip in "${IPS[@]}"; do
 done
 cl_note "who is served through all three routers"
 
-count_loop() { # count_loop FILE IP...: requests through the routers until FILE.stop
+count_loop() { # count_loop FILE IP...: requests through the routers until FILE.stop; then FILE.done
 	local f=$1
 	shift
-	docker exec "$CLIENT" rm -f "$f" "$f.stop"
+	docker exec "$CLIENT" rm -f "$f" "$f.stop" "$f.done"
 	docker exec -d "$CLIENT" sh -c "while [ ! -e $f.stop ]; do for ip in $*; do curl -s -o /dev/null -w '%{http_code}\n' \
-		--max-time 15 --cacert /tmp/root.pem --resolve $HOST:$HTTPS_PORT:\$ip https://$HOST:$HTTPS_PORT/ >>$f; done; sleep 0.2; done"
+		--max-time 15 --cacert /tmp/root.pem --resolve $HOST:$HTTPS_PORT:\$ip https://$HOST:$HTTPS_PORT/ >>$f; done; sleep 0.2; done; touch $f.done"
 }
-stop_loop() { # stop_loop FILE: stops the loop and prints "total failed"
+stop_loop() { # stop_loop FILE: stops the loop, once its last request has ended, and prints "total failed"
 	docker exec "$CLIENT" touch "$1.stop"
-	sleep 16
+	wait_for 120 docker exec "$CLIENT" test -e "$1.done" || cl_fail "the request loop $1 did not stop within 120 s"
 	docker exec "$CLIENT" sh -c "awk '{ n++ } \$1 != \"200\" { bad++ } END { print n+0, bad+0 }' $1"
 }
 check_loop() { # check_loop FILE WHAT MIN
