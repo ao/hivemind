@@ -32,7 +32,7 @@ func TestAStartThatCannotBindRecordsNothing(t *testing.T) {
 	if _, _, err := run(t, "", "init", "--data-dir", data); err != nil {
 		t.Fatal(err)
 	}
-	port := unusedPort(t)
+	port := unusedClusterPort(t)
 	s := testServe(t, data, map[string]string{"HIVEMIND_ADVERTISE": "127.0.0.2", "HIVEMIND_CLUSTER_PORT": strconv.Itoa(port)})
 	if err := s.stop(); err != nil {
 		t.Fatal(err)

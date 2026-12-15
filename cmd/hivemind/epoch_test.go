@@ -169,7 +169,7 @@ func TestAWorkerRefusesTheServerFromBeforeARestore(t *testing.T) {
 	if _, _, err := run(t, "", "init", "--data-dir", dataA); err != nil {
 		t.Fatal(err)
 	}
-	port := unusedPort(t)
+	port := unusedClusterPort(t)
 	env := map[string]string{"HIVEMIND_ADVERTISE": "127.0.0.1", "HIVEMIND_CLUSTER_PORT": strconv.Itoa(port)}
 	a := testServe(t, dataA, env)
 
@@ -305,7 +305,7 @@ func TestServeGivesAStoreRestoredFromBeforeEpochsItsEpoch(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(restored, "restored-epoch")); err != nil || string(b) != "1\n" {
 		t.Fatalf("restored-epoch: %q, %v", b, err)
 	}
-	s := testServe(t, restored, map[string]string{"HIVEMIND_ADVERTISE": "127.0.0.1", "HIVEMIND_CLUSTER_PORT": strconv.Itoa(unusedPort(t))})
+	s := testServe(t, restored, map[string]string{"HIVEMIND_ADVERTISE": "127.0.0.1", "HIVEMIND_CLUSTER_PORT": strconv.Itoa(unusedClusterPort(t))})
 	if l := s.logs.String(); !strings.Contains(l, "the restored store has its epoch now") || !strings.Contains(l, "cluster listening") ||
 		!strings.Contains(l, "epoch=1") {
 		t.Errorf("serve on the restored store:\n%s", l)

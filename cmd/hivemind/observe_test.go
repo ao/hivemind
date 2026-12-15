@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -149,6 +150,37 @@ func unusedPort(t *testing.T) int {
 	}
 	defer ln.Close()
 	return ln.Addr().(*net.TCPAddr).Port
+}
+
+// unusedClusterPort returns a port for HIVEMIND_CLUSTER_PORT: serve takes
+// it, the join port above it and the server port two above. unusedPort's
+// port is an ephemeral one, and the next ports are the ones the system hands
+// to the test's own connections, at once on macOS, which allocates them in
+// order: serve's join listener then found its port taken. This picks three
+// free ports in a row from 20000 to 29999, below the ephemeral range of
+// Linux (32768) and of macOS (49152), so no connection takes them meanwhile.
+func unusedClusterPort(t *testing.T) int {
+	t.Helper()
+	for range 100 {
+		p := 20000 + rand.IntN(10000-2)
+		var lns []net.Listener
+		for i := range 3 {
+			ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(p+i))
+			if err != nil {
+				break
+			}
+			lns = append(lns, ln)
+		}
+		ok := len(lns) == 3
+		for _, ln := range lns {
+			ln.Close()
+		}
+		if ok {
+			return p
+		}
+	}
+	t.Fatal("no three free ports in a row on 127.0.0.1 from 20000 to 29999")
+	return 0
 }
 
 func waitUntil(t *testing.T, what string, cond func() bool) {
