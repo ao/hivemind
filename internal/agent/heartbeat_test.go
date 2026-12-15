@@ -67,13 +67,20 @@ func TestRunRenewsTheLeaseDuringASlowPass(t *testing.T) {
 	}
 	a.Trigger()
 	<-inStop
+	// Five renewals take 50 ms at a 10 ms heartbeat. Under the race detector
+	// on a busy machine they can take longer than any fixed window, so the
+	// test waits for them, for up to 10 s. Renewed only when a pass reports,
+	// the lease would get none while the stop hangs, however long it hung.
 	before := src.renewals.Load()
-	time.Sleep(200 * time.Millisecond)
+	deadline := time.Now().Add(10 * time.Second)
+	for src.renewals.Load()-before < 5 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	during := src.renewals.Load() - before
 	close(release)
 
 	if during < 5 {
-		t.Fatalf("%d lease renewals in 200 ms while a pass was stopping a container, want at least 5", during)
+		t.Fatalf("%d lease renewals in 10 s while a pass was stopping a container, want at least 5", during)
 	}
 	waitFor(t, func() bool { return len(e.running()) == 0 })
 	cancel()
