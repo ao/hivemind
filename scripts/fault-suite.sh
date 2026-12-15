@@ -3,6 +3,7 @@
 #
 #   NODES=3 ./scripts/fault-suite.sh   (default)
 #   NODES=5 ./scripts/fault-suite.sh
+#   ./scripts/fault-suite.sh flap lose-server-slow   some of the scenarios
 #
 # NODES is the total number of nodes: one server and NODES-1 workers, each a
 # docker:dind container on one private network with a subnet of its own, as
@@ -13,8 +14,9 @@
 # replicas, so one replica stays pending on the port) and busybox sleep (app
 # spread, NODES replicas).
 #
-# The scenarios run one after another on one cluster. Each starts from a
-# converged cluster and ends with the convergence check:
+# The scenarios run one after another on one cluster, in the order below,
+# all of them or those named. Each starts from a converged cluster and ends
+# with the convergence check:
 #
 #   kill-worker   docker kill a worker. Its spread replica runs elsewhere within
 #                 30 s. The worker starts again with its data directory; the
@@ -103,6 +105,26 @@ case "$NODES" in
 	exit 2
 	;;
 esac
+
+ALL=(kill-worker kill-server partition slow flap lose-server-partition lose-server-slow start-hold-late)
+SCENARIOS=()
+if [ $# -gt 0 ]; then
+	for sc in "$@"; do
+		case " ${ALL[*]} " in
+		*" $sc "*) ;;
+		*)
+			echo "fault-suite: unknown scenario $sc (known: ${ALL[*]})" >&2
+			exit 2
+			;;
+		esac
+	done
+	# In the suite's order, whatever the order of the arguments.
+	for sc in "${ALL[@]}"; do
+		case " $* " in *" $sc "*) SCENARIOS+=("$sc") ;; esac
+	done
+else
+	SCENARIOS=("${ALL[@]}")
+fi
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=lib/cluster.sh
@@ -722,15 +744,14 @@ scenario_start_hold_late() {
 }
 
 setup
-scenario_kill_worker
-scenario_kill_server
-scenario_partition
-scenario_slow
-scenario_flap
-scenario_lose_server_partition
-scenario_lose_server_slow
-scenario_start_hold_late
+for sc in "${SCENARIOS[@]}"; do
+	"scenario_${sc//-/_}"
+done
 
 cl_note "summary for $NODES nodes:"
 for r in "${RESULTS[@]}"; do cl_note "  $r"; done
-cl_note "all fault scenarios passed on $NODES nodes"
+if [ "${#SCENARIOS[@]}" = "${#ALL[@]}" ]; then
+	cl_note "all fault scenarios passed on $NODES nodes"
+else
+	cl_note "fault scenarios ${SCENARIOS[*]} passed on $NODES nodes"
+fi
