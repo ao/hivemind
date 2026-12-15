@@ -37,8 +37,9 @@
 #     hivemind nodes shows it drained, and after node eligibility --enable it
 #     takes a web replica again
 #   - certificate renewal: the binary is built with -tags hivemind_testknobs,
-#     and the server runs with HIVEMIND_TEST_CERT_LIFETIME=10m, so node
-#     certificates fall due after about 6m40s. Each worker renews over the
+#     and the server runs with HIVEMIND_TEST_CERT_LIFETIME=6m
+#     (CLUSTER_CERT_MINUTES), so node certificates fall due 4 minutes after
+#     the join, once the checks above are done. Each worker renews over the
 #     node API and keeps working without a restart: node.crt changes, the
 #     key and certificate stay mode 0600, the server logs each renewal and
 #     renews its own certificate, and the apps stay at their counts. After
@@ -84,7 +85,12 @@ cl_init integration
 # happens during the run. The network gets its own subnet, so the server can
 # be replaced by a new container at the same address.
 CL_GO_TAGS=hivemind_testknobs
-CL_SERVER_ENV=HIVEMIND_TEST_CERT_LIFETIME=10m
+# Certificates fall due at two thirds of their lifetime, so the checks from
+# the join to the drain, about three minutes on a CI runner, come first. The
+# suite waits for the end of the first certificates, so a longer lifetime
+# makes it that much longer.
+CERT_MINUTES=${CLUSTER_CERT_MINUTES:-6}
+CL_SERVER_ENV=HIVEMIND_TEST_CERT_LIFETIME=${CERT_MINUTES}m
 CL_NET_SUBNET=auto
 cl_add_node
 cl_add_node
@@ -100,7 +106,7 @@ cl_note "addresses: server $CL_S_IP, $W1 $(cl_ip_of "$W1"), $W2 $(cl_ip_of "$W2"
 cl_check_server_listeners
 cl_note "server listeners: API on 127.0.0.1:4483; cluster and join ports on $CL_S_IP only"
 cl_join
-# The first node certificates were issued by now, and last 10 minutes.
+# The first node certificates were issued by now, and last CERT_MINUTES.
 JOINED_AT=$(date +%s)
 W1_ID=${CL_IDS[1]}
 W2_ID=${CL_IDS[2]}
@@ -358,12 +364,12 @@ docker exec "$S" hivemind delete calm >/dev/null || cl_fail "delete calm"
 calm_gone() { [ -z "$(containers_of calm)" ]; }
 wait_for 60 calm_gone || cl_fail "calm's containers were not removed: $(containers_of calm | tr '\n' ';')"
 
-# Certificate renewal. Certificates last 10 minutes here, so each worker
-# renews about 6m40s after it joined, and keeps running.
+# Certificate renewal. Certificates last CERT_MINUTES here, so each worker
+# renews two thirds of that after it joined, and keeps running.
 renewed() { # renewed NODE CERT0: the worker logged a renewal and its node.crt changed
 	docker exec "$1" grep -q "node certificate renewed" /var/log/hivemind.log && [ "$(cert_sum "$1")" != "$2" ]
 }
-wait_for 480 renewed "$W1" "$W1_CERT0" || cl_fail "$W1 did not renew its certificate"
+wait_for $((CERT_MINUTES * 48)) renewed "$W1" "$W1_CERT0" || cl_fail "$W1 did not renew its certificate"
 wait_for 120 renewed "$W2" "$W2_CERT0" || cl_fail "$W2 did not renew its certificate"
 for c in "$W1" "$W2"; do
 	modes=$(docker exec "$c" stat -c '%a %n' /var/lib/hivemind/node.key /var/lib/hivemind/node.crt)
@@ -393,7 +399,7 @@ cl_note "both workers renewed their certificates and kept working; $(docker exec
 # from now on. w1 has had its log poll open since it started, so this is where
 # a connection kept from before the renewal would show: its lease would lapse,
 # or its logs stop answering.
-left=$((JOINED_AT + 600 + 20 - $(date +%s)))
+left=$((JOINED_AT + CERT_MINUTES * 60 + 20 - $(date +%s)))
 if [ "$left" -gt 0 ]; then
 	cl_note "waiting $left s, until the first certificates have expired"
 	sleep "$left"

@@ -51,6 +51,18 @@ func isolate(t *testing.T) string {
 	return home
 }
 
+// defaultClientConfig is where init writes the client config in a home that
+// isolate set up: $XDG_CONFIG_HOME/hivemind on Linux, and on macOS, where
+// os.UserConfigDir is ~/Library/Application Support, there.
+func defaultClientConfig(t *testing.T) string {
+	t.Helper()
+	d, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(d, "hivemind", "config.yaml")
+}
+
 func mode(t *testing.T, path string) fs.FileMode {
 	t.Helper()
 	fi, err := os.Stat(path)
@@ -63,7 +75,7 @@ func mode(t *testing.T, path string) fs.FileMode {
 func TestInit(t *testing.T) {
 	home := isolate(t)
 	data := filepath.Join(home, "data")
-	cc := filepath.Join(home, ".config", "hivemind", "config.yaml")
+	cc := defaultClientConfig(t)
 
 	out, _, err := run(t, "", "init", "--data-dir", data)
 	if err != nil {

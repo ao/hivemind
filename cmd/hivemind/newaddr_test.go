@@ -156,7 +156,7 @@ func TestServeAdvertisesANameAndBindsTheClusterAddress(t *testing.T) {
 	if _, _, err := run(t, "", "init", "--data-dir", data); err != nil {
 		t.Fatal(err)
 	}
-	port := unusedPort(t)
+	port := unusedClusterPort(t)
 	n := testServe(t, data, map[string]string{
 		"HIVEMIND_ADVERTISE":    "hivemind.invalid",
 		"HIVEMIND_CLUSTER_ADDR": "127.0.0.1",
@@ -339,7 +339,7 @@ func TestRestoreAtANewAddress(t *testing.T) {
 	if _, _, err := run(t, "", "init", "--data-dir", dataA); err != nil {
 		t.Fatal(err)
 	}
-	portA := unusedPort(t)
+	portA := unusedClusterPort(t)
 	a := testServe(t, dataA, map[string]string{"HIVEMIND_ADVERTISE": "127.0.0.2", "HIVEMIND_CLUSTER_PORT": strconv.Itoa(portA)})
 
 	// A worker joins the old address, and runs.
@@ -381,7 +381,7 @@ func TestRestoreAtANewAddress(t *testing.T) {
 	if _, _, err := run(t, "", "restore", file, "--data-dir", dataB); err != nil {
 		t.Fatal(err)
 	}
-	portB := unusedPort(t)
+	portB := unusedClusterPort(t)
 	b := testServe(t, dataB, map[string]string{"HIVEMIND_ADVERTISE": "127.0.0.3", "HIVEMIND_CLUSTER_PORT": strconv.Itoa(portB)})
 	ca, err := pki.LoadCA(dataB)
 	if err != nil {

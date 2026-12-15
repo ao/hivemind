@@ -5,7 +5,8 @@ on:
     branches: [main]
   pull_request:
   workflow_call:
-  # The fault suite runs on a weekly schedule and on demand; see its job.
+  # The fault and edge suites run on a weekly schedule and on demand; see
+  # their jobs.
   schedule:
     - cron: '17 4 * * 1'
   workflow_dispatch:
@@ -15,67 +16,378 @@ on:
 permissions:
   contents: read
 
+# A push to a pull request cancels the run of the push before it, which
+# frees its runners for the new one. Pushes to main, tags (through
+# release.yml) and the schedule each run to the end.
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# The account runs at most 20 jobs at once, and is often given fewer runners
+# than that, so there are few jobs, and the long ones start first: the
+# Docker suites need nothing before them, and the short jobs wait for the
+# build, about a minute, which leaves the first runners to the suites.
+#
+# Caches: each kind of job has its own Go build and module cache, keyed by
+# go.mod and go.sum, with actions/cache. setup-go's cache is off, as all the
+# Linux jobs would share its one key. The suites build their binaries with
+# the runner's Go (HIVEMIND_GO_BUILD=host, see scripts/lib/cluster.sh); the
+# tests that run in a golang container get a directory on the runner as
+# their cache volume. The first job of a kind that misses its cache saves
+# it, and later runs read it, pull requests too.
 jobs:
+  # ------------------------------------------------------------------
+  # The Docker suites, longest first. Each builds what it runs.
+
+  # Three nodes: placement, ports, logs, a lost node, drain, certificate
+  # renewal and expiry, disaster recovery, slow removals beside rollouts,
+  # and node removal.
+  integration-cluster:
+    name: Integration (cluster)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      HIVEMIND_GO_BUILD: host
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-suite-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+      - run: ./scripts/integration-cluster.sh
+
+  # A rolling upgrade of three servers from the 2.3 tag, which it builds,
+  # with the Raft entries a minute before and after, and then a CA rotation
+  # with several servers. integration-ha.sh runs it after its own checks;
+  # here it is a job of its own, beside them.
+  integration-haops:
+    name: Integration (several servers, upgrade and CA rotation)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      HIVEMIND_GO_BUILD: host
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-suite-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+      - run: ./scripts/integration-haops.sh
+
+  # A cluster of three servers and two workers with routers: formation by
+  # join, the leader killed during writes, the old leader back, a partition
+  # that isolates the leader, quorum lost, and a server removed. With
+  # HA_OPS=0, as integration-haops.sh is the job above.
+  integration-ha:
+    name: Integration (several servers)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      HIVEMIND_GO_BUILD: host
+      HA_OPS: '0'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-suite-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+      - run: ./scripts/integration-ha.sh
+
+  # HTTPS routing on three nodes with a router each, against Pebble, a test
+  # ACME CA, on the runner's private Docker network.
+  integration-routing:
+    name: Integration (routing)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      HIVEMIND_GO_BUILD: host
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-suite-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+      - run: ./scripts/integration-routing.sh
+
+  # The integration tests of the Go packages against Docker-in-Docker on this
+  # runner, in a golang container: the agent's in one job, the others in
+  # another, each with a daemon and registry of its own. With no arguments,
+  # scripts/integration-docker.sh runs them all, in this order.
+  integration-one-node:
+    name: Integration (one node, ${{ matrix.part }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: agent
+            packages: ./internal/agent/...
+          - part: health, CLI, rollout and runtime
+            packages: ./internal/health/... ./cmd/hivemind/... ./internal/rollout/... ./internal/runtime/...
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/hm-docker-go
+          key: go-docker-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+      - name: Run the integration tests
+        env:
+          PACKAGES: ${{ matrix.packages }}
+        run: |
+          mkdir -p "$HOME/.cache/hm-docker-go"
+          # shellcheck disable=SC2086 # one argument per package
+          CACHE_VOLUME="$HOME/.cache/hm-docker-go" ./scripts/integration-docker.sh $PACKAGES
+
+  # A server restored on a machine with a new IP address, twice: a cluster
+  # that advertises a DNS name, whose record moves, and one that advertises
+  # an IP address, whose workers move with hivemind node set-server.
+  integration-newaddr:
+    name: Integration (new server address)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      HIVEMIND_GO_BUILD: host
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-suite-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+      - run: ./scripts/integration-newaddr.sh
+
+  # Rotations of the cluster CA with a routed app serving through every
+  # router: a whole one, one with a worker offline, one aborted in the renew
+  # phase, and one restored from a backup taken in the renew phase.
+  integration-ca:
+    name: Integration (CA rotation)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      HIVEMIND_GO_BUILD: host
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-suite-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+      - run: ./scripts/integration-ca.sh
+
+  # A cluster of mixed versions: the 2.0.0 release binary as the server and
+  # as a worker, and this build as a worker and then as the upgraded server;
+  # then a CA rotation with the 2.0.0 worker, upgraded in place during it.
+  integration-mixed:
+    name: Integration (mixed versions)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HIVEMIND_GO_BUILD: host
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-suite-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+      - run: ./scripts/integration-mixed.sh
+
+  # The fault suite on three nodes: kill, partition, slow and flap, and the
+  # server's whole machine lost and restored at a new address while a worker
+  # is partitioned and while one is slow. Its timings are the ones reported
+  # in the docs, so it runs weekly and on demand rather than on every pull
+  # request; the cluster job covers placement and one node loss on every
+  # change. On one cluster it takes about 20 minutes, so it runs as two
+  # parts, each on a cluster of its own: the node faults, and the losses of
+  # the server's machine, one after another as in the whole suite.
+  fault-suite:
+    name: Fault suite (3 nodes, ${{ matrix.part }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: node faults
+            scenarios: kill-worker kill-server partition slow flap
+          - part: server loss
+            scenarios: lose-server-partition lose-server-slow start-hold-late
+    env:
+      HIVEMIND_GO_BUILD: host
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-suite-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+      - name: Run the scenarios
+        env:
+          SCENARIOS: ${{ matrix.scenarios }}
+        run: |
+          # shellcheck disable=SC2086 # one argument per scenario
+          NODES=3 ./scripts/fault-suite.sh $SCENARIOS
+
+  # The edge suite: dockerd killed and restarted under the agent, failing
+  # pulls, full disks on a node and on the server, kill -9 of serve under
+  # write load, crash loops, logs -f across a server restart, damaged worker
+  # data directories, the largest spec, and the server down under a worker.
+  # Each scenario starts nodes of its own. The whole suite takes about 20
+  # minutes, so it runs as three parts of about 7, with the fault suite.
+  edge-suite:
+    name: Edge suite (${{ matrix.scenarios }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        scenarios:
+          - kill-serve docker-restart
+          - pulls server-down logs-restart datadir limits
+          - crashloop node-disk server-disk
+    env:
+      HIVEMIND_GO_BUILD: host
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-suite-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+      - name: Run the scenarios
+        env:
+          SCENARIOS: ${{ matrix.scenarios }}
+        run: |
+          # shellcheck disable=SC2086 # one argument per scenario
+          ./scripts/edge-suite.sh $SCENARIOS
+
+  # ------------------------------------------------------------------
+  # The Go checks.
+
   unit:
     name: Unit tests (race)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache: false
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-unit-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+      - run: make test-race
+
+  # go mod verify, go vet, gofmt and staticcheck. staticcheck is pinned in the
+  # Makefile, so a new check does not turn the build red without a change
+  # there.
+  lint:
+    name: Lint (vet, gofmt, staticcheck)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/.cache/staticcheck
+            ~/go/pkg/mod
+          key: go-lint-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
       - run: go mod verify
-      - run: go vet ./...
-      - run: go test -race -count=1 ./...
+      - run: make vet lint
 
-  # Pinned, so a new check does not turn the build red without a change here.
-  staticcheck:
-    name: staticcheck
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - run: go run honnef.co/go/tools/cmd/staticcheck@2026.2.2 ./...
-      # gofmt -l prints the files that are not formatted, and exits 0 either way.
-      - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
-
-  # Every release platform compiles with CGO disabled.
+  # Every release platform compiles with CGO disabled, as make build-all
+  # builds them: linux, darwin and windows, each on amd64 and arm64.
   build:
-    name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
+    name: Build (6 platforms)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      matrix:
-        include:
-          - { goos: linux, goarch: amd64 }
-          - { goos: linux, goarch: arm64 }
-          - { goos: darwin, goarch: amd64 }
-          - { goos: darwin, goarch: arm64 }
-          - { goos: windows, goarch: amd64, ext: .exe }
-          - { goos: windows, goarch: arm64, ext: .exe }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: Cross-compile
-        env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          EXT: ${{ matrix.ext }}
-          CGO_ENABLED: '0'
-        run: go build -trimpath -o "hivemind${EXT}" ./cmd/hivemind
+          cache: false
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-build-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+      - run: make build-all
+      - run: ls -l dist
 
-  # Runs the binary built on each runner, from an empty directory.
+  # Runs the binary built on each runner, from an empty directory. macOS
+  # runners can be scarce; a job that never got a runner is run again by
+  # retry.yml.
   smoke:
     name: Smoke ${{ matrix.name }}
+    needs: build
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 10
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { name: linux-amd64, runner: ubuntu-latest }
@@ -83,8 +395,10 @@ jobs:
           - { name: darwin-arm64, runner: macos-latest }
           - { name: windows-amd64, runner: windows-latest }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      # setup-go's own cache: its key is the runner's OS and architecture,
+      # and this is the only job that uses it.
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: Build for this runner
@@ -102,178 +416,73 @@ jobs:
           "$RUNNER_TEMP/hivemind$ext" version
           "$RUNNER_TEMP/hivemind$ext" --help
 
+  # Every fuzz target for 60 seconds, in three jobs of six targets, one
+  # after another, each with all of the runner's CPUs, as when each target
+  # had a job of its own. scripts/fuzz.sh finds the targets, so a new one is
+  # fuzzed without a change here.
+  fuzz:
+    name: Fuzz (part ${{ matrix.shard }} of 3)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-fuzz-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+      - name: Fuzz each target for 60 seconds
+        env:
+          SHARD: ${{ matrix.shard }}/3
+          FUZZTIME: 60s
+        run: ./scripts/fuzz.sh
+
   # The binary in an empty image: no libc, no shell. init and serve run too,
   # and serve answers /healthz from a Docker-in-Docker daemon.
   scratch:
     name: Scratch image and serve
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - run: ./scripts/scratch-smoke.sh
-
-  # The one-node integration suite, against Docker-in-Docker on this runner.
-  integration-one-node:
-    name: Integration (one node)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - run: ./scripts/integration-docker.sh
-
-  # The README quick start, run against a one-node cluster.
-  quickstart:
-    name: Quick start
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-      - run: ./scripts/quickstart-check.sh
-
-  # Every fuzz target, for 60 seconds each. The list is kept in step with
-  # `grep -rn "^func Fuzz" --include=*_test.go`.
-  fuzz:
-    name: Fuzz ${{ matrix.target }}
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { pkg: ./internal/compose, target: FuzzConvert }
-          - { pkg: ./internal/config, target: FuzzLoadFile }
-          - { pkg: ./internal/auth, target: FuzzParseBearer }
-          - { pkg: ./internal/runtime/docker, target: FuzzStdCopy }
-          - { pkg: ./internal/spec, target: FuzzAppJSON }
-          - { pkg: ./internal/spec, target: FuzzParseImage }
-          - { pkg: ./internal/spec, target: FuzzParseRegistryHost }
-          - { pkg: ./internal/scheduler, target: FuzzPlace }
-          - { pkg: ./internal/server, target: FuzzDecodeApp }
-          - { pkg: ./internal/pki, target: FuzzParseJoinToken }
-          - { pkg: ./internal/pki, target: FuzzParseNodeURI }
-          - { pkg: ./internal/nodeapi, target: FuzzDecodeStatus }
-          - { pkg: ./internal/nodeapi, target: FuzzDecodeAssignments }
-          - { pkg: ./internal/nodeapi, target: FuzzDecodeRegister }
-          - { pkg: ./internal/nodeapi, target: FuzzDecodeRoutes }
-          - { pkg: ./internal/nodeapi, target: FuzzDecodeTLSRequest }
+    env:
+      HIVEMIND_GO_BUILD: host
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: Fuzz for 60 seconds
-        env:
-          FUZZ_PKG: ${{ matrix.pkg }}
-          FUZZ_TARGET: ${{ matrix.target }}
-        run: go test -run='^$' -fuzz="^${FUZZ_TARGET}\$" -fuzztime=60s "$FUZZ_PKG"
+          cache: false
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-suite-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+      - run: ./scripts/scratch-smoke.sh
 
-  # The multi-node suite comes with scripts/integration-cluster.sh. hashFiles is
-  # not allowed in a job's if:, so a small job reports whether the script is in
-  # the tree, and the cluster job is skipped until it is.
-  cluster-script:
-    name: Check for the cluster script
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      present: ${{ steps.check.outputs.present || 'false' }}
-    steps:
-      - uses: actions/checkout@v4
-      - id: check
-        if: hashFiles('scripts/integration-cluster.sh') != ''
-        run: echo "present=true" >> "$GITHUB_OUTPUT"
-
-  integration-cluster:
-    name: Integration (cluster)
-    needs: cluster-script
-    if: needs.cluster-script.outputs.present == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - run: ./scripts/integration-cluster.sh
-
-  # A server restored on a machine with a new IP address, twice: a cluster
-  # that advertises a DNS name, whose record moves, and one that advertises
-  # an IP address, whose workers move with hivemind node set-server.
-  integration-newaddr:
-    name: Integration (new server address)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - run: ./scripts/integration-newaddr.sh
-
-  # Rotations of the cluster CA with a routed app serving through every
-  # router: a whole one, one with a worker offline, one aborted in the renew
-  # phase, and one restored from a backup taken in the renew phase.
-  integration-ca:
-    name: Integration (CA rotation)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - run: ./scripts/integration-ca.sh
-
-  # A cluster of three servers and two workers with routers: formation by
-  # join, the leader killed during writes, the old leader back, a partition
-  # that isolates the leader, quorum lost, and a server removed; then
-  # integration-haops.sh, a rolling upgrade from the 2.3.0 tag and a CA
-  # rotation with several servers, which builds 2.3.0 too.
-  integration-ha:
-    name: Integration (several servers)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - run: ./scripts/integration-ha.sh
-
-  # A cluster of mixed versions: the 2.0.0 release binary as the server and
-  # as a worker, and this build as a worker and then as the upgraded server;
-  # then a CA rotation with the 2.0.0 worker, upgraded in place during it.
-  integration-mixed:
-    name: Integration (mixed versions)
+  # The README quick start against a one-node cluster, in a golang container
+  # that builds hivemind.
+  quickstart:
+    name: Quick start
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - run: ./scripts/integration-mixed.sh
-
-  # HTTPS routing on three nodes with a router each, against Pebble, a test
-  # ACME CA, on the runner's private Docker network.
-  integration-routing:
-    name: Integration (routing)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - run: ./scripts/integration-routing.sh
-
-  # The fault suite on three nodes: kill, partition, slow and flap, and the
-  # server's whole machine lost and restored at a new address while a worker
-  # is partitioned and while one is slow. Before the server-loss scenarios it
-  # took about 20 minutes here; they added about 7 minutes on a 16-vCPU build
-  # machine. Its timings are the ones reported in the docs, so it runs weekly
-  # and on demand rather than on every pull request. The cluster job above
-  # covers placement and one node loss on every change.
-  fault-suite:
-    name: Fault suite (3 nodes)
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - run: NODES=3 ./scripts/fault-suite.sh
-
-  # The edge suite: dockerd killed and restarted under the agent, failing
-  # pulls, full disks on a node and on the server, kill -9 of serve under
-  # write load, crash loops, logs -f across a server restart, damaged worker
-  # data directories and the largest spec. It takes about 25 minutes, so it
-  # runs with the fault suite.
-  edge-suite:
-    name: Edge suite
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-      - run: ./scripts/edge-suite.sh
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/hm-docker-go
+          key: go-docker-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+      - run: |
+          mkdir -p "$HOME/.cache/hm-docker-go"
+          CACHE_VOLUME="$HOME/.cache/hm-docker-go" ./scripts/quickstart-check.sh

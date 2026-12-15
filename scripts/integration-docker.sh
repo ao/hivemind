@@ -20,7 +20,33 @@
 # have the password.
 #
 # Needs Docker on the host. Run from anywhere in the repository.
+#
+#   ./scripts/integration-docker.sh                       every package, in the order above
+#   ./scripts/integration-docker.sh ./internal/agent/...  only the packages named, in the order above
+#
+# CI runs the agent's tests and the others' as two jobs, each with a daemon
+# and a registry of its own.
 set -euo pipefail
+
+ALL_PKGS=(./internal/agent/... ./internal/health/... ./cmd/hivemind/... ./internal/rollout/... ./internal/runtime/...)
+PKGS=()
+if [ $# -gt 0 ]; then
+	for p in "$@"; do
+		case " ${ALL_PKGS[*]} " in
+		*" $p "*) ;;
+		*)
+			echo "integration-docker: unknown package $p (known: ${ALL_PKGS[*]})" >&2
+			exit 2
+			;;
+		esac
+	done
+	# In the order above: the runtime tests kill the daemon, so they go last.
+	for p in "${ALL_PKGS[@]}"; do
+		case " $* " in *" $p "*) PKGS+=("$p") ;; esac
+	done
+else
+	PKGS=("${ALL_PKGS[@]}")
+fi
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 DIND_IMAGE=${DIND_IMAGE:-docker:dind}
@@ -61,7 +87,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "integration-docker: daemon $dind, go container $gocont, registry $regcont"
+echo "integration-docker: daemon $dind, go container $gocont, registry $regcont; packages ${PKGS[*]}"
 docker network create "$net" >/dev/null
 docker volume create "$sockvol" >/dev/null
 docker volume create "$datavol" >/dev/null
@@ -173,12 +199,10 @@ docker run -d --name "$gocont" --network "container:$dind" \
 	-e "HIVEMIND_IT_REGISTRY_PASSWORD=$regpw" \
 	"$GO_IMAGE" \
 	bash -c 'rc=0
-		go test -race -count=1 -tags integration -v ./internal/agent/... || rc=1
-		go test -race -count=1 -tags integration -v ./internal/health/... || rc=1
-		go test -race -count=1 -tags integration -v ./cmd/hivemind/... || rc=1
-		go test -race -count=1 -tags integration -v ./internal/rollout/... || rc=1
-		go test -race -count=1 -tags integration -v ./internal/runtime/... || rc=1
-		exit $rc' >/dev/null
+		for p in "$@"; do
+			go test -race -count=1 -tags integration -v "$p" || rc=1
+		done
+		exit $rc' bash "${PKGS[@]}" >/dev/null
 
 # The daemon test blocks in a call and then writes $marker. Kill the daemon's
 # container then, so the call fails the way a daemon crash would. The loop ends
@@ -199,7 +223,8 @@ stopper=$!
 docker logs -f "$gocont" || true
 rc=$(docker wait "$gocont")
 # The private registry test must have run, not been skipped or filtered out.
-if [ "$rc" = 0 ] && ! docker logs "$gocont" 2>&1 | grep -- '--- PASS: TestCLIPrivateRegistry' >/dev/null; then
+if [ "$rc" = 0 ] && [[ " ${PKGS[*]} " == *" ./cmd/hivemind/... "* ]] &&
+	! docker logs "$gocont" 2>&1 | grep -- '--- PASS: TestCLIPrivateRegistry' >/dev/null; then
 	echo "integration-docker: TestCLIPrivateRegistry did not pass" >&2
 	rc=1
 fi

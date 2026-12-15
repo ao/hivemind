@@ -150,17 +150,19 @@ served() { [ "$(code "$1")" = 200 ]; }
 
 # loop_start FILE IP: requests through IP's router in the client, one after
 # another, each status code on a line of FILE ("000" for none), until
-# FILE.stop exists.
+# FILE.stop exists; then FILE.done.
 loop_start() {
 	docker exec -d "$CLIENT" sh -c "while [ ! -e $1.stop ]; do curl -s -o /dev/null -w '%{http_code}\n' --connect-timeout 3 \
-		--max-time 15 --cacert /tmp/root.pem --resolve $HOST:$HTTPS_PORT:$2 https://$HOST:$HTTPS_PORT/ >>$1; sleep 0.05; done"
+		--max-time 15 --cacert /tmp/root.pem --resolve $HOST:$HTTPS_PORT:$2 https://$HOST:$HTTPS_PORT/ >>$1; sleep 0.05; done; touch $1.done"
 }
 
 # loop_stop FILE [WAIT]: stops the loop and prints its codes, one a line,
-# after WAIT seconds (16 by default, for the request in flight to end).
+# once the request in flight has ended; with WAIT 0, at once.
 loop_stop() {
 	docker exec "$CLIENT" touch "$1.stop"
-	sleep "${2:-16}"
+	if [ "${2:-}" != 0 ]; then
+		wait_for 120 docker exec "$CLIENT" test -e "$1.done" || cl_fail "the request loop $1 did not stop within 120 s"
+	fi
 	docker exec "$CLIENT" cat "$1"
 }
 
