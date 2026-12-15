@@ -154,12 +154,16 @@ An app can name `routes: [{host: www.example.com, port: 80}]`, and a node starte
 ## Development
 
 ```sh
-make test              # go test -race -count=1 ./...
+make test              # the inner loop: go vet, then go test -short ./...; unchanged packages are cached
+make check             # before a push: gofmt, staticcheck, vet, go test -race -count=1 ./..., the six builds, smoke
+make fuzz              # every fuzz target for 60 s; FUZZTIME=10s for a quick pass
 make docs              # regenerate docs/cli.md
 make quickstart-check  # run the quick start above against a node in Docker-in-Docker
 ```
 
-`scripts/integration-cluster.sh` runs three nodes in Docker-in-Docker and checks placement and node loss, and `scripts/integration-ha.sh` three servers and two workers, with the leader killed, cut off and stopped. They need Docker.
+`make test` runs the 60 s concurrency test for 5 s and skips the crash test, which starts child processes; `make test-race` and `make check` run every test in full, as CI does.
+
+The Docker suites are scripts, each runnable on its own: `scripts/integration-docker.sh` (the packages' integration tests against one daemon; name packages to run some), `integration-cluster.sh` (three nodes: placement, node loss, drain, certificate renewal, disaster recovery), `integration-ha.sh` and `integration-haops.sh` (three servers and two workers; the rolling upgrade and CA rotation), `integration-routing.sh`, `integration-ca.sh`, `integration-newaddr.sh`, `integration-mixed.sh`, `scratch-smoke.sh`, and the weekly `fault-suite.sh` and `edge-suite.sh`, which take scenario names to run some. They need Docker, and build their binaries with the `go` on your machine when there is one (`HIVEMIND_GO_BUILD=docker` builds in `golang:1.27` instead). CI runs each in a job of its own, the long ones in parts; see `.github/workflows/test.yml`.
 
 ## License
 
