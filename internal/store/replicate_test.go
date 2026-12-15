@@ -555,10 +555,32 @@ func FuzzDecodeBatch(f *testing.F) {
 			t.Fatal(err)
 		}
 		b2, err := DecodeBatch(again)
-		if err != nil || !reflect.DeepEqual(b, b2) {
+		if err != nil || !reflect.DeepEqual(nanFree(b), nanFree(b2)) {
 			t.Fatalf("round trip changed the batch: %v", err)
 		}
 	})
+}
+
+// aNaN stands for a NaN argument in nanFree.
+type aNaN struct{}
+
+// nanFree is b with each NaN argument replaced by aNaN{}, for
+// reflect.DeepEqual, to which a NaN is not equal to itself: a float64 NaN
+// that round trips is the same NaN, but DeepEqual says it changed.
+func nanFree(b Batch) Batch {
+	stmts := make([]Statement, len(b.Stmts))
+	for i, st := range b.Stmts {
+		args := slices.Clone(st.Args)
+		for j, a := range args {
+			if f, ok := a.(float64); ok && math.IsNaN(f) {
+				args[j] = aNaN{}
+			}
+		}
+		st.Args = args
+		stmts[i] = st
+	}
+	b.Stmts = stmts
+	return b
 }
 
 // TestRecorderRefusesAWriteAsAQuery: a write run through a query while the
